@@ -546,7 +546,7 @@ app.post('/api/declarations', async (req, res) => {
         id, number, date, city, recipient, equipment, sender, carrier, 
         signatureSender, signatureCarrier, requestNumber,
         shipToAddressTo, employeeEmail, deliveryDate, requestType, priority, legalHold,
-        pdfBase64
+        pdfBase64, allowDuplicateRequest
     } = req.body;
     
     const newDeclHost = {
@@ -555,15 +555,67 @@ app.post('/api/declarations', async (req, res) => {
         shipToAddressTo, employeeEmail, deliveryDate, requestType, priority, legalHold
     };
 
+    const reqTrim = (requestNumber || '').toString().trim();
+    let client = null;
+
     try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+
+        // Trava transacional atômica por número de chamado (impede duplicação por duplo clique ou 2 PCs simultâneos)
+        if (reqTrim.length > 5) {
+            await client.query('SELECT pg_advisory_xact_lock(hashtext(UPPER($1)))', [reqTrim]);
+        }
+
+        // Verifica se o registro já existe (edição, assinatura ou reenvio de e-mail)
+        const existingById = await client.query('SELECT id, request_number FROM declarations WHERE id::text = $1', [id || '']);
+        const isExistingRecord = existingById.rows.length > 0;
+        const previousReqTrim = isExistingRecord ? (existingById.rows[0].request_number || '').toString().trim() : '';
+        const isSameRequestOnEdit = isExistingRecord && previousReqTrim.toUpperCase() === reqTrim.toUpperCase();
+
+        // Impede gravar um segundo registro para o mesmo chamado a menos que o usuário tenha confirmado explicitamente
+        if (!allowDuplicateRequest && reqTrim.length > 5 && !isSameRequestOnEdit) {
+            const dupReqCheck = await client.query(
+                `SELECT id, number, date, request_number, sender
+                 FROM declarations
+                 WHERE UPPER(TRIM(request_number)) = UPPER($1)
+                   AND id::text <> $2
+                 ORDER BY created_at DESC
+                 LIMIT 1`,
+                [reqTrim, id || '']
+            );
+            if (dupReqCheck.rows.length > 0) {
+                await client.query('ROLLBACK');
+                client.release();
+                client = null;
+                const existing = dupReqCheck.rows[0];
+                console.warn('Duplicate request_number blocked in POST:', reqTrim, 'existing DNI:', existing.number);
+                return res.status(409).json({
+                    error: 'duplicate_request',
+                    message: `O chamado ${reqTrim} já possui a DNI #${existing.number}.`,
+                    existing: {
+                        id: existing.id,
+                        number: existing.number,
+                        date: existing.date,
+                        requestNumber: existing.request_number,
+                        senderName: existing.sender?.name || '',
+                        companyName: existing.sender?.companyName || ''
+                    }
+                });
+            }
+        }
+
         // Prevent duplicate numbers if a different ID is trying to use the same number
-        const dupCheck = await pool.query('SELECT id FROM declarations WHERE number = $1 AND id <> $2', [number, id]);
+        const dupCheck = await client.query('SELECT id FROM declarations WHERE number = $1 AND id::text <> $2', [number, id || '']);
         if (dupCheck.rows.length > 0) {
+            await client.query('ROLLBACK');
+            client.release();
+            client = null;
             console.warn('Duplicate declaration number detected:', number);
             return res.status(409).json({ error: 'duplicate_number', message: 'Número de declaração já existe.' });
         }
 
-        await pool.query(
+        await client.query(
             `INSERT INTO declarations (
                 id, number, date, city, recipient, equipment, sender, carrier, 
                 signature_sender, signature_carrier, request_number,
@@ -593,6 +645,10 @@ app.post('/api/declarations', async (req, res) => {
                 shipToAddressTo, employeeEmail, deliveryDate, requestType, priority, legalHold
             ]
         );
+
+        await client.query('COMMIT');
+        client.release();
+        client = null;
 
         // Log the action
         const usernameForLog = parseUsernameHeader(req.headers['x-username'], 'desconhecido');
@@ -799,6 +855,11 @@ app.post('/api/declarations', async (req, res) => {
             }
         })();
     } catch (err) {
+        if (client) {
+            try { await client.query('ROLLBACK'); } catch (_) {}
+            client.release();
+            client = null;
+        }
         if (err.code === '23505') {
             console.warn('Duplicate declaration number detected:', number);
             return res.status(409).json({ error: 'duplicate_number', message: 'Número de declaração já existe.' });

@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   PlusIcon,
   PrinterIcon,
@@ -93,6 +93,7 @@ const App: React.FC = () => {
   const [sigModal, setSigModal] = useState<{ open: boolean; type: 'sender' | 'carrier' | null }>({ open: false, type: null });
   const [isMenuCollapsed, setIsMenuCollapsed] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const isGeneratingRef = useRef<boolean>(false);
   const [showPassword, setShowPassword] = useState(false);
   const [showNewPass, setShowNewPass] = useState(false);
   const [showConfirmPass, setShowConfirmPass] = useState(false);
@@ -187,7 +188,7 @@ const App: React.FC = () => {
     if (newReq && newReq.length > 5) {
       try {
         const excludeId = baseState.id || '';
-        const res = await fetch(`${API_URL}/declarations/check-request?requestNumber=${encodeURIComponent(newReq)}&excludeId=${encodeURIComponent(excludeId)}`);
+        const res = await fetch(`${API_URL}/declarations/check-request?requestNumber=${encodeURIComponent(newReq)}&excludeId=${encodeURIComponent(excludeId)}`, { cache: 'no-store' });
         if (res.ok) {
           const checkData = await res.json();
           if (checkData.exists && Array.isArray(checkData.declarations) && checkData.declarations.length > 0) {
@@ -514,7 +515,8 @@ const App: React.FC = () => {
   };
 
   const handleGenerate = async (data: Partial<Declaration>, skipDuplicateReqCheck = false) => {
-    if (isLoading) return;
+    if (isGeneratingRef.current) return;
+    isGeneratingRef.current = true;
     setIsLoading(true);
     let attempts = 0;
     const maxAttempts = 3;
@@ -525,12 +527,13 @@ const App: React.FC = () => {
     const reqNumToCheck = (data?.requestNumber || '').trim();
     if (!isEditing && !skipDuplicateReqCheck && reqNumToCheck.length > 5) {
       try {
-        const checkRes = await fetch(`${API_URL}/declarations/check-request?requestNumber=${encodeURIComponent(reqNumToCheck)}`);
+        const checkRes = await fetch(`${API_URL}/declarations/check-request?requestNumber=${encodeURIComponent(reqNumToCheck)}`, { cache: 'no-store' });
         if (checkRes.ok) {
           const checkData = await checkRes.json();
           if (checkData.exists && Array.isArray(checkData.declarations) && checkData.declarations.length > 0) {
             const first = checkData.declarations[0];
             const nums = checkData.declarations.map((d: any) => `#${d.number}`).join(', ');
+            isGeneratingRef.current = false;
             setIsLoading(false);
             showNotification(
               'Chamado Já Possui DNI',
@@ -639,11 +642,46 @@ const App: React.FC = () => {
             'Content-Type': 'application/json',
             'x-username': encodeURIComponent(currentUsername || 'admin')
           },
-          body: JSON.stringify({ ...newDeclHost, pdfBase64 })
+          body: JSON.stringify({ ...newDeclHost, pdfBase64, allowDuplicateRequest: skipDuplicateReqCheck })
         });
 
         if (response.status === 409) {
           const errData = await response.json();
+          if (errData.error === 'duplicate_request') {
+            const existing = errData.existing;
+            const existingInfo = existing
+              ? `#${existing.number} - ${existing.senderName || 'Sem nome'} em ${existing.date}`
+              : 'já registrada no sistema';
+            if (!isEditing) {
+              setActiveDeclaration({
+                id: '',
+                number: '',
+                date: '',
+                city: data?.city || 'CAMPINAS',
+                recipient: data?.recipient || INITIAL_RECIPIENT,
+                equipment: data?.equipment || INITIAL_EQUIPMENT,
+                sender: data?.sender || INITIAL_SENDER,
+                carrier: data?.carrier || INITIAL_CARRIER,
+                requestNumber: data?.requestNumber || '',
+                employeeEmail: data?.employeeEmail || '',
+                shipToAddressTo: data?.shipToAddressTo,
+                deliveryDate: data?.deliveryDate,
+                requestType: data?.requestType,
+                priority: data?.priority,
+                legalHold: data?.legalHold
+              });
+              setView('edit');
+            }
+            showNotification(
+              'Chamado Já Possui DNI',
+              `O chamado ${reqNumToCheck} já possui DNI emitida (${existingInfo}). Deseja realmente emitir uma nova DNI duplicada para este mesmo chamado?`,
+              'confirm',
+              () => {
+                handleGenerate(data, true);
+              }
+            );
+            return false;
+          }
           if (errData.error === 'duplicate_number') {
             if (!isEditing && attempts < maxAttempts) {
               console.warn(`Duplicate number detected (${formattedNum}), retrying attempt ${attempts + 1}...`);
@@ -683,6 +721,7 @@ const App: React.FC = () => {
     try {
       await tryGenerate();
     } finally {
+      isGeneratingRef.current = false;
       setIsLoading(false);
     }
   };
@@ -1181,7 +1220,7 @@ const App: React.FC = () => {
                     {/* Botões Flutuantes Premium */}
                     <div className="no-print fixed bottom-12 right-12 flex flex-col gap-4 z-50">
                       <ActionButton
-                        icon={<FilePlus2Icon className="w-5 h-5" />}
+                        icon={<PlusIcon className="w-5 h-5" />}
                         onClick={() => { setActiveDeclaration(null); setView('edit'); }}
                         title="Nova Declaração"
                         variant="secondary"
